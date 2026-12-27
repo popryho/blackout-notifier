@@ -11,14 +11,12 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from tests import KYIV
 from tests.support import (
     LOG,
     BotTestCase,
     PostgresBackend,
     markdown_v2_problems,
     schedule,
-    tg,
     update,
 )
 
@@ -41,12 +39,6 @@ def busiest(times: list, seconds: int) -> int:
         sum(1 for time in times if 0 <= (time - start).total_seconds() < seconds)
         for start in times
     )
-
-
-def updated_line(stamp: datetime) -> str:
-    """The header line a post shows for an update published at `stamp`."""
-    shown = stamp.astimezone(KYIV).strftime("%d.%m.%Y %H:%M")
-    return f"🔄 Оновлено: {tg.escape_markdown_v2(shown)}"
 
 
 class ReplayScenarios:
@@ -96,11 +88,9 @@ class ReplayScenarios:
 
         self.assertEqual(len(periods), 23)
         self.assertEqual(self.kinds(notices), ["emergency", "cancelled"] * len(periods))
-        # Each notice shows the update time that was saved in the database
-        stamps = [stamp for period in periods for stamp in period]
-        for notice, stamp in zip(notices, stamps):
-            self.assertEqual(notice.text.splitlines()[1], updated_line(stamp))
-        self.assertLessEqual(set(stamps), set(self.backend.tracker()))
+        # Each period starts and ends at the time of an update the bot recorded
+        stamps = {stamp for period in periods for stamp in period}
+        self.assertLessEqual(stamps, set(self.backend.tracker()))
         self.assertEqual(len(self.backend.tracker()), 134)
 
     def test_safety_limit_is_never_reached(self):

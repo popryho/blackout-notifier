@@ -21,8 +21,8 @@ MORNING = [(360, 600)]  # 06:00-10:00, already over when the tests start at 12:0
 EVENING = [(1080, 1320)]  # 18:00-22:00
 AFTERNOON = [(900, 1200)]  # 15:00-20:00
 HEADER = "🗓️ Графік відключень, 1\\.1 група\n🔄 Оновлено: 10\\.03\\.2026 "
-STARTED = "\n\n⚠️ Аварійні відключення\n▪️ Графік тимчасово не діє"
-CANCELLED = "\n\n✅ Аварійні відключення скасовано\n▪️ Графік знову діє"
+STARTED = "⚠️ Аварійні відключення\n▪️ Графік тимчасово не діє"
+CANCELLED = "✅ Аварійні відключення скасовано\n▪️ Графік знову діє"
 ON_HOLD = "Post limit reached, updates are on hold until it clears."
 
 
@@ -51,7 +51,7 @@ class EmergencyScenarios:
         posts = self.poll(self.in_emergency(30))
 
         self.assertEqual(self.kinds(posts), ["emergency"])
-        self.assertEqual(posts[0].text, HEADER + "12:30" + STARTED)
+        self.assertEqual(posts[0].text, STARTED)
         self.assertEqual(posts[0].parse_mode, "MarkdownV2")
         self.assertEqual(self.backend.periods(), [(utc(10, 30), None)])
 
@@ -106,7 +106,7 @@ class EmergencyScenarios:
         posts = self.poll(self.scheduled(90))
 
         self.assertEqual(self.kinds(posts), ["cancelled"])
-        self.assertEqual(posts[0].text, HEADER + "13:30" + CANCELLED)
+        self.assertEqual(posts[0].text, CANCELLED)
         self.assertEqual(posts[0].parse_mode, "MarkdownV2")
 
     def test_end_with_a_new_schedule_posts_the_notice_and_then_the_schedule(self):
@@ -116,22 +116,22 @@ class EmergencyScenarios:
         posts = self.poll(self.scheduled(90, today_outages=AFTERNOON))
 
         self.assertEqual(self.kinds(posts), ["cancelled", "schedule"])
-        self.assertEqual(posts[0].text, HEADER + "13:30" + CANCELLED)
+        self.assertEqual(posts[0].text, CANCELLED)
         self.assertEqual(
             posts[1].text,
             HEADER + "13:30\n\nна *10\\.03\\.2026*\n▪️ 15:00 \\- 20:00  \\[5 год\\.\\]",
         )
 
-    def test_end_notice_carries_the_update_time_saved_in_the_database(self):
+    def test_update_times_are_saved_not_the_times_the_bot_saw_them(self):
         self.poll(self.scheduled(0))
-        self.poll(self.in_emergency(30))
+        started = self.in_emergency(30)
+        self.at(37)  # the bot sees each update seven minutes after it was published
+        self.poll(started)
         ended = self.scheduled(90)
-        self.at(97)  # the bot sees the update seven minutes after it was published
+        self.at(97)
+        self.poll(ended)
 
-        (post,) = self.poll(ended)
-
-        self.assertEqual(post.text, HEADER + "13:30" + CANCELLED)
-        self.assertEqual(self.backend.tracker()[-1], utc(11, 30))
+        self.assertEqual(self.backend.tracker()[-2:], [utc(10, 30), utc(11, 30)])
         self.assertEqual(self.backend.periods(), [(utc(10, 30), utc(11, 30))])
 
     def test_emergency_can_start_again_after_it_ended(self):

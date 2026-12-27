@@ -237,25 +237,17 @@ class MessageBuilder:
 
         return "\n".join(message_lines)
 
-    def build_emergency_message(self, schedule_data: ScheduleData) -> str:
+    def build_emergency_message(self) -> str:
         """Construct a Telegram message about emergency shutdowns starting.
 
         It names no dates: the emergency lasts until the bot says it is over.
         """
-        header = self._build_header(schedule_data.updated_on)
-        return (
-            f"{header}\n\n"
-            f"⚠️ Аварійні відключення\n"
-            f"{escape_markdown_v2('▪️ Графік тимчасово не діє')}"
-        )
+        return escape_markdown_v2("⚠️ Аварійні відключення\n▪️ Графік тимчасово не діє")
 
-    def build_emergency_ended_message(self, schedule_data: ScheduleData) -> str:
+    def build_emergency_ended_message(self) -> str:
         """Construct a Telegram message about emergency shutdowns being over."""
-        header = self._build_header(schedule_data.updated_on)
-        return (
-            f"{header}\n\n"
-            f"✅ Аварійні відключення скасовано\n"
-            f"{escape_markdown_v2('▪️ Графік знову діє')}"
+        return escape_markdown_v2(
+            "✅ Аварійні відключення скасовано\n▪️ Графік знову діє"
         )
 
     def _build_header(self, updated_on: str) -> str:
@@ -386,7 +378,7 @@ class ScheduleManager:
             logger.warning("Emergency period already open, not announcing again.")
             return
 
-        message = self.message_builder.build_emergency_message(schedule_data)
+        message = self.message_builder.build_emergency_message()
         if self._post(message):
             logger.info("Emergency notification sent.")
 
@@ -398,7 +390,7 @@ class ScheduleManager:
             logger.warning("No open emergency period to close.")
             return
 
-        message = self.message_builder.build_emergency_ended_message(schedule_data)
+        message = self.message_builder.build_emergency_ended_message()
         if self._post(message):
             logger.info("Emergency end notification sent.")
 
