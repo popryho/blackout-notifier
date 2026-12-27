@@ -2,16 +2,18 @@
 
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import requests
 from loguru import logger
 
 from config import CHECK_INTERVAL, DSO_ID, GROUP_ID, KYIV_TIMEZONE, REGION_ID
 from db import (
+    EmergencyPeriodRepository,
     OutageScheduleRepository,
     ScheduleUpdateTrackerRepository,
     get_database_manager,
@@ -20,6 +22,16 @@ from tg import escape_markdown_v2, format_duration, send_telegram_message
 
 logger.remove()
 logger.add(sys.stderr, level="INFO")
+
+# Day status the API reports while emergency shutdowns replace the schedule
+EMERGENCY_STATUS = "EmergencyShutdowns"
+
+# Safety net against a flood of posts, e.g. if the API starts flapping.
+# Twice the busiest hour and day on record; tests/test_replay.py checks that.
+MAX_POSTS_PER_HOUR = 8
+MAX_POSTS_PER_DAY = 20
+# One update posts at most an emergency notice and a schedule
+MAX_POSTS_PER_UPDATE = 2
 
 
 def parse_slot_time(minutes_since_midnight: int, date: datetime.date) -> datetime:
@@ -46,6 +58,14 @@ def parse_slot_time(minutes_since_midnight: int, date: datetime.date) -> datetim
         minutes,
         tzinfo=KYIV_TIMEZONE,
     )
+
+
+def parse_updated_on(updated_on: str) -> datetime:
+    """Parse the API's updatedOn timestamp, assuming UTC if it has no offset."""
+    dt = datetime.fromisoformat(updated_on)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 class SlotType(Enum):
@@ -217,29 +237,62 @@ class MessageBuilder:
 
         return "\n".join(message_lines)
 
-    def build_emergency_message(
-        self, schedule_data: ScheduleData, dates: List[datetime.date]
-    ) -> str:
-        """Construct a Telegram message about emergency shutdowns."""
+    def build_emergency_message(self, schedule_data: ScheduleData) -> str:
+        """Construct a Telegram message about emergency shutdowns starting.
+
+        It names no dates: the emergency lasts until the bot says it is over.
+        """
         header = self._build_header(schedule_data.updated_on)
-        dates_str = ", ".join(date.strftime("*%d\\.%m\\.%Y*") for date in dates)
         return (
             f"{header}\n\n"
             f"⚠️ Аварійні відключення\n"
-            f"{escape_markdown_v2('▪️ Графік не діє на')} {dates_str}"
+            f"{escape_markdown_v2('▪️ Графік тимчасово не діє')}"
+        )
+
+    def build_emergency_ended_message(self, schedule_data: ScheduleData) -> str:
+        """Construct a Telegram message about emergency shutdowns being over."""
+        header = self._build_header(schedule_data.updated_on)
+        return (
+            f"{header}\n\n"
+            f"✅ Аварійні відключення скасовано\n"
+            f"{escape_markdown_v2('▪️ Графік знову діє')}"
         )
 
     def _build_header(self, updated_on: str) -> str:
         """Build the message header."""
-        dt = datetime.fromisoformat(updated_on)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        kyiv_time = dt.astimezone(KYIV_TIMEZONE)
+        kyiv_time = parse_updated_on(updated_on).astimezone(KYIV_TIMEZONE)
         formatted_time = kyiv_time.strftime("%d.%m.%Y %H:%M")
         return (
             f"🗓️ Графік відключень, {escape_markdown_v2(self.group_id)} група\n"
             f"🔄 Оновлено: {escape_markdown_v2(formatted_time)}"
         )
+
+
+class PostLimiter:
+    """Caps how many messages may be posted per rolling hour and per rolling day."""
+
+    def __init__(
+        self, per_hour: int, per_day: int, clock: Callable[[], float] = time.monotonic
+    ):
+        self.per_hour = per_hour
+        self.per_day = per_day
+        self.clock = clock
+        self._posted_at = deque()
+
+    def can_post(self, count: int = 1) -> bool:
+        """Check whether `count` more messages fit within both limits."""
+        now = self.clock()
+        while self._posted_at and now - self._posted_at[0] >= 86400:
+            self._posted_at.popleft()
+        last_hour = sum(1 for posted in self._posted_at if now - posted < 3600)
+        return (
+            last_hour + count <= self.per_hour
+            and len(self._posted_at) + count <= self.per_day
+        )
+
+    def record(self) -> None:
+        """Count a message that is about to be posted."""
+        self._posted_at.append(self.clock())
 
 
 class ScheduleManager:
@@ -250,19 +303,22 @@ class ScheduleManager:
         self.processor = ScheduleProcessor()
         self.message_builder = MessageBuilder(group_id)
         self.check_interval = check_interval
-        # Emergency dates already notified, to send the warning only once
-        self.notified_emergency_dates: List[datetime.date] = []
+        self.post_limiter = PostLimiter(MAX_POSTS_PER_HOUR, MAX_POSTS_PER_DAY)
+        self.on_hold = False
 
         # Initialize database repositories
         self.db_manager = get_database_manager()
         self.outage_repo = OutageScheduleRepository(self.db_manager)
         self.tracker_repo = ScheduleUpdateTrackerRepository(self.db_manager)
+        # Whether subscribers have been told about an emergency; survives restarts
+        self.emergency_repo = EmergencyPeriodRepository(self.db_manager)
 
     def initialize_database(self) -> None:
         """Initialize database tables."""
         try:
             self.outage_repo.initialize_table()
             self.tracker_repo.initialize_table()
+            self.emergency_repo.initialize_table()
             logger.info("Database initialized successfully.")
         except Exception as e:
             logger.error(f"Failed to initialize database: {e}")
@@ -271,6 +327,11 @@ class ScheduleManager:
     def update_and_notify(self) -> None:
         """Fetch schedule, update database, and send notifications."""
         try:
+            # While the safety limit is reached no update is processed, so the
+            # latest one is still new when posting is allowed again
+            if not self._posting_allowed():
+                return
+
             # Fetch schedule data
             schedule_data = self.fetcher.fetch_schedule()
             if not schedule_data:
@@ -284,8 +345,14 @@ class ScheduleManager:
             logger.info(f"Schedule updated: {schedule_data.updated_on}")
             logger.info(f"Schedule data: {schedule_data}")
 
-            # Warn about emergency shutdowns (schedule has no slots then)
-            self._notify_emergency_if_needed(schedule_data)
+            # Announce emergency shutdowns once when they begin and once when
+            # they end, however many updates arrive in between
+            emergency_now = self._is_emergency(schedule_data)
+            emergency_announced = self.emergency_repo.has_open_period()
+            if emergency_now and not emergency_announced:
+                self._announce_emergency_start(schedule_data)
+            elif emergency_announced and not emergency_now:
+                self._announce_emergency_end(schedule_data)
 
             # Update database with new schedule (only if changed)
             has_changes = self._update_database(schedule_data)
@@ -302,25 +369,54 @@ class ScheduleManager:
         except Exception as e:
             logger.error(f"Error in update_and_notify: {e}")
 
-    def _notify_emergency_if_needed(self, schedule_data: ScheduleData) -> None:
-        """Send emergency notification once per new set of emergency dates."""
-        emergency_dates = [
-            datetime.fromisoformat(day_data["date"]).date()
+    @staticmethod
+    def _is_emergency(schedule_data: ScheduleData) -> bool:
+        """Check whether the API reports emergency shutdowns for either day."""
+        return any(
+            day_data.get("status") == EMERGENCY_STATUS
             for day_data in (schedule_data.today, schedule_data.tomorrow)
-            if day_data.get("status") == "EmergencyShutdowns"
-        ]
+        )
 
-        if emergency_dates and emergency_dates != self.notified_emergency_dates:
-            try:
-                message = self.message_builder.build_emergency_message(
-                    schedule_data, emergency_dates
-                )
-                send_telegram_message(message, parse_mode="MarkdownV2")
-                logger.info(f"Emergency notification sent for {emergency_dates}.")
-            except Exception as e:
-                logger.error(f"Failed to send emergency notification: {e}")
+    def _announce_emergency_start(self, schedule_data: ScheduleData) -> None:
+        """Tell subscribers that emergency shutdowns began."""
+        # Record the period before posting: if anything fails after this point,
+        # the warning is skipped rather than sent twice.
+        started_at = parse_updated_on(schedule_data.updated_on)
+        if not self.emergency_repo.open_period(started_at):
+            logger.warning("Emergency period already open, not announcing again.")
+            return
 
-        self.notified_emergency_dates = emergency_dates
+        message = self.message_builder.build_emergency_message(schedule_data)
+        if self._post(message):
+            logger.info("Emergency notification sent.")
+
+    def _announce_emergency_end(self, schedule_data: ScheduleData) -> None:
+        """Tell subscribers that emergency shutdowns are over."""
+        # Close the period before posting, for the same reason it is opened first
+        ended_at = parse_updated_on(schedule_data.updated_on)
+        if not self.emergency_repo.close_open_period(ended_at):
+            logger.warning("No open emergency period to close.")
+            return
+
+        message = self.message_builder.build_emergency_ended_message(schedule_data)
+        if self._post(message):
+            logger.info("Emergency end notification sent.")
+
+    def _posting_allowed(self) -> bool:
+        """Check that the posts of one more update fit within the safety limit."""
+        allowed = self.post_limiter.can_post(MAX_POSTS_PER_UPDATE)
+        if not allowed and not self.on_hold:
+            logger.error("Post limit reached, updates are on hold until it clears.")
+        self.on_hold = not allowed
+        return allowed
+
+    def _post(self, message: str) -> bool:
+        """Post a message unless the safety limit is reached."""
+        if not self.post_limiter.can_post():
+            logger.error("Post limit reached, message not sent.")
+            return False
+        self.post_limiter.record()
+        return send_telegram_message(message, parse_mode="MarkdownV2")
 
     def _is_schedule_updated(self, updated_on: str) -> bool:
         """Check if the schedule was updated."""
@@ -427,8 +523,7 @@ class ScheduleManager:
         """Send notification message."""
         try:
             message = self.message_builder.build_message(schedule_data)
-            if message:
-                send_telegram_message(message, parse_mode="MarkdownV2")
+            if message and self._post(message):
                 logger.info("Notification sent successfully.")
         except Exception as e:
             logger.error(f"Failed to send notification: {e}")

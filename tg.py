@@ -7,9 +7,24 @@ from loguru import logger
 
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, KYIV_TIMEZONE
 
+# Seconds to wait for Telegram before giving up, so a stalled request can't hang the bot
+TELEGRAM_TIMEOUT = 30
 
-def send_telegram_message(message: str, parse_mode: str = None) -> None:
-    """Send a message via Telegram Bot API with night-hour silent mode."""
+
+def _describe_error(error: requests.RequestException) -> str:
+    """Describe a failed Telegram request without exposing the bot token."""
+    response = getattr(error, "response", None)
+    if response is not None:
+        # Telegram explains the rejection (e.g. a formatting error) in the body
+        return f"HTTP {response.status_code}: {response.text}"
+    return str(error).replace(str(TELEGRAM_BOT_TOKEN), "<token>")
+
+
+def send_telegram_message(message: str, parse_mode: str = None) -> bool:
+    """Send a message via Telegram Bot API with night-hour silent mode.
+
+    Returns True if Telegram accepted the message.
+    """
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     data = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
 
@@ -21,11 +36,13 @@ def send_telegram_message(message: str, parse_mode: str = None) -> None:
         data["parse_mode"] = parse_mode
 
     try:
-        response = requests.post(url, data=data)
+        response = requests.post(url, data=data, timeout=TELEGRAM_TIMEOUT)
         response.raise_for_status()
         logger.info("Telegram message sent successfully.")
+        return True
     except requests.RequestException as e:
-        logger.error(f"Failed to send Telegram message: {e}")
+        logger.error(f"Failed to send Telegram message: {_describe_error(e)}")
+        return False
 
 
 def format_duration(duration: timedelta) -> str:

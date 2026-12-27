@@ -38,6 +38,7 @@ class TableType(Enum):
     HOST_STATUS = "host_status"
     OUTAGE_SCHEDULE = "outage_schedule"
     SCHEDULE_UPDATE_TRACKER = "schedule_update_tracker"
+    EMERGENCY_PERIOD = "emergency_period"
 
 
 class DatabaseManager:
@@ -86,6 +87,25 @@ class DatabaseManager:
                         return cur.fetchall()
                     conn.commit()
                     return None
+        except Exception as e:
+            logger.error(f"Query execution error: {e}")
+            raise
+
+    def execute_returning(
+        self, query: str, params: Optional[Tuple] = None
+    ) -> List[Tuple]:
+        """Execute a data-modifying query, commit it and return its RETURNING rows.
+
+        execute_query(fetch=True) returns before committing, which is fine for
+        SELECT but would roll back an INSERT or UPDATE.
+        """
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(query, params or ())
+                    rows = cur.fetchall()
+                    conn.commit()
+                    return rows
         except Exception as e:
             logger.error(f"Query execution error: {e}")
             raise
@@ -273,3 +293,62 @@ class ScheduleUpdateTrackerRepository(BaseRepository):
         """Save the last updated datetime to tracker."""
         query = f"INSERT INTO {self.table_name} (last_updated) VALUES (%s)"
         self.db_manager.execute_query(query, (datetime_str,))
+
+
+class EmergencyPeriodRepository(BaseRepository):
+    """Repository for emergency shutdown periods.
+
+    A row with ended_at IS NULL means emergency shutdowns are in effect and
+    subscribers have been told. The unique index allows only one such row, so
+    each period can be opened, and therefore announced, only once.
+    """
+
+    def __init__(self, db_manager: DatabaseManager):
+        super().__init__(db_manager)
+        self.table_name = TableType.EMERGENCY_PERIOD.value
+
+    def initialize_table(self) -> None:
+        """Initialize the emergency_period table."""
+        self.db_manager.execute_query(
+            f"""
+            CREATE TABLE IF NOT EXISTS {self.table_name} (
+                id BIGSERIAL PRIMARY KEY,
+                started_at TIMESTAMPTZ NOT NULL,
+                ended_at TIMESTAMPTZ
+            )
+            """
+        )
+        self.db_manager.execute_query(
+            f"""
+            CREATE UNIQUE INDEX IF NOT EXISTS {self.table_name}_single_open
+            ON {self.table_name} ((ended_at IS NULL)) WHERE ended_at IS NULL
+            """
+        )
+        logger.info(f"{self.table_name} table initialized.")
+
+    def has_open_period(self) -> bool:
+        """Check whether an emergency period is in effect."""
+        query = f"SELECT 1 FROM {self.table_name} WHERE ended_at IS NULL LIMIT 1"
+        return bool(self.db_manager.execute_query(query, fetch=True))
+
+    def open_period(self, started_at: datetime) -> bool:
+        """Record that emergency shutdowns began.
+
+        Returns False if a period is already open.
+        """
+        query = f"""
+            INSERT INTO {self.table_name} (started_at) VALUES (%s)
+            ON CONFLICT DO NOTHING RETURNING id
+        """
+        return bool(self.db_manager.execute_returning(query, (started_at,)))
+
+    def close_open_period(self, ended_at: datetime) -> bool:
+        """Record that emergency shutdowns ended.
+
+        Returns False if no period was open.
+        """
+        query = f"""
+            UPDATE {self.table_name} SET ended_at = %s
+            WHERE ended_at IS NULL RETURNING id
+        """
+        return bool(self.db_manager.execute_returning(query, (ended_at,)))
